@@ -1,0 +1,31 @@
+# pyproject.toml
+
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "desi_toolkit"
+version = "0.1.0"
+authors = [
+    { name = "Dougal Ferguson", email = "dougal.ferguson@manchester.ac.uk" },
+    { name = "Anna Zetterström", email = "anna.zetterstrom@manchester.ac.uk" },
+]
+description = "A package for processing and visualizing Desi data."
+readme = "README.md"
+requires-python = ">=3.8"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+]
+dependencies = [
+    "zarr",
+    "numpy",
+    "matplotlib",
+    "pyimzml",
+    "scipy",
+    "scikit-learn",  # 'sklearn' maps to 'scikit-learn'
+    "opencv-python", # This is the package for 'cv2'
+    "tifffile"
+]
