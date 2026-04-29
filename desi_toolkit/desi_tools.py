@@ -14,6 +14,7 @@ import cv2
 import matplotlib.pyplot as plt
 from skimage import segmentation
 import tifffile
+from tqdm import tqdm  # optional progress bar
 
 
 
@@ -23,6 +24,99 @@ def test_function_start():
     checking to see if this works
     """
     print ("calling the function works")
+
+
+
+def read_desi(txtfilename: str):
+
+    # Read in the mass data
+    mass = np.genfromtxt(
+        txtfilename, delimiter="\t", skip_header=3, dtype=np.float32, max_rows=1
+    )
+    mass = mass[3:]
+
+    # Read in the data block, including the x and y coordinates
+    data = np.genfromtxt(txtfilename, delimiter="\t", skip_header=4, dtype=np.float32)
+
+    # Determine the x and y coordinates (in micrometers?) and the number of pixels
+    xpositions = data[:, 1]
+    ypositions = data[:, 2]
+    xpixels = np.unique(xpositions).shape[0]
+    ypixels = np.unique(ypositions).shape[0]
+
+    # Remove the x/y coordinates from the data block and convert to integers
+    data = data[:, 3:-2]
+    data.astype(np.int32)
+
+    # Sort the data into increasing mass
+    sorted = mass.argsort()
+    mass = mass[sorted]
+    data = data[:, sorted]
+    data = tic_normalize(data)
+
+    # Calculate the total ion spectrum
+    totalspectrum = np.sum(data, 0)
+
+    # Reshape the data into a hypercube
+    data = data.reshape(ypixels, xpixels, -1)
+
+    # Calculate the total ion image
+    totalimage = np.sum(data, 2)
+
+    # # Plot total ion spectrum and total ion image
+    # plt.stem(mass,totalspectrum, markerfmt=" ")
+    # plt.show()
+
+    # plt.imshow(totalimage)
+    # plt.show()
+    
+    dict_to_return = {'data': data,
+                      'totalimage': totalimage, 
+                      'xpositions': xpositions, 
+                      'ypositions': ypositions, 
+                      'xpixels': xpixels, 
+                      'ypixels': ypixels,
+                      'totalspectrum': totalspectrum,
+                      'totalimage': totalimage,
+                      'mass': mass      
+        }
+    
+    return dict_to_return 
+
+
+
+def tic_normalize(data_matrix):
+    """
+    Performs Total Ion Current (TIC) normalization on a 2D mass spectrometry array.
+    Assumes rows are individual pixels (spectra) and columns are m/z intensities.
+    """
+    print("Applying TIC Normalization...")
+    
+    # 1. Calculate the total intensity sum (TIC) for each pixel.
+    # keepdims=True keeps the result as a column vector so we can divide the 2D matrix by it.
+    pixel_tics = np.nansum(data_matrix, axis=1, keepdims=True)
+    
+    # 2. Prevent division by zero for pixels that are completely blank/empty.
+    # We temporarily change 0s to 1s. (0 divided by 1 is still 0, so the data remains correct).
+    pixel_tics[pixel_tics == 0] = 1 
+    
+    # 3. Divide each pixel's spectrum by its TIC
+    normalized_data = data_matrix / pixel_tics
+    
+    # 4. Scale the data back to a readable intensity range.
+    # By multiplying by the median TIC of the whole image, your peak intensities 
+    # remain in the 10^4 to 10^9 range rather than becoming fractions like 0.0001.
+    valid_tics = pixel_tics[pixel_tics > 1]
+    if len(valid_tics) > 0:
+        median_tic = np.median(valid_tics)
+        normalized_data = normalized_data * median_tic
+        
+    print("TIC Normalization complete.")
+    return normalized_data
+
+
+
+
 
 
 def get_ion_image(imz, coords, ref_mz, tol):
@@ -111,6 +205,84 @@ def pick_top_peaks(imz, num_peaks=1000):
 
 
 
+def process_desi_dataset(imz, ref_mz, tol=0.2, num_peaks=1000, mask_invert=False):
+    """
+    Complete DESI preprocessing pipeline:
+    - Computes average spectrum and selects top peaks
+    - Builds a tissue mask from a reference m/z
+    - Creates a TIC-normalized, masked DESI datacube
+
+    Parameters
+    ----------
+    imz : ImzMLParser object
+        The loaded DESI dataset.
+    ref_mz : float
+        Reference m/z used to create the tissue mask.
+    tol : float, optional (default=0.2)
+        m/z tolerance for integration.
+    num_peaks : int, optional (default=1000)
+        Number of top peaks to retain.
+    mask_invert : bool, optional (default=False)
+        If True, invert the tissue mask (useful if Otsu misclassifies background).
+
+    Returns
+    -------
+    cube : np.ndarray
+        3D array [n_peaks, height, width] of normalized and masked data.
+    picked_mz : np.ndarray
+        Array of selected m/z values.
+    tissue_mask : np.ndarray
+        2D boolean array marking tissue regions (True = tissue).
+    ref_image : np.ndarray
+        2D reference ion image used for masking.
+    """
+
+    # --- Step 1: Peak picking from average spectrum ---
+    mz_dict = {}
+    for idx in range(len(imz.coordinates)):
+        mzs, intensities = imz.getspectrum(idx)
+        for m, inten in zip(mzs, intensities):
+            mz_dict[m] = mz_dict.get(m, 0) + inten
+
+    all_mz = np.array(list(mz_dict.keys()))
+    all_int = np.array(list(mz_dict.values()))
+    top_idx = np.argsort(all_int)[-num_peaks:]
+    picked_mz = np.sort(all_mz[top_idx])
+    
+
+    # --- Step 2: Build reference ion image and mask ---
+    coords = imz.coordinates
+    x_max = max(c[0] for c in coords)
+    y_max = max(c[1] for c in coords)
+
+    ref_image = np.zeros((y_max, x_max))
+    for idx, (x, y, _) in enumerate(coords):
+        mzs, intensities = imz.getspectrum(idx)
+        sel = (mzs > ref_mz - tol) & (mzs < ref_mz + tol)
+        ref_image[y-1, x-1] = intensities[sel].sum() if sel.any() else 0
+
+    thresh = threshold_otsu(ref_image)
+    tissue_mask = ref_image < thresh if mask_invert else ref_image > thresh
+
+    # --- Step 3: Build TIC-normalized and masked datacube ---
+    cube = np.zeros((len(picked_mz), y_max, x_max))
+    for idx, (x, y, _) in enumerate(coords):
+        mzs, intensities = imz.getspectrum(idx)
+        tic = intensities.sum()
+        for i, mz_value in enumerate(picked_mz):
+            sel = (mzs > mz_value - tol) & (mzs < mz_value + tol)
+            ion_intensity = intensities[sel].sum() if sel.any() else 0
+            norm_intensity = ion_intensity / tic if tic > 0 else 0
+            cube[i, y-1, x-1] = norm_intensity
+
+    # Apply tissue mask
+    cube *= tissue_mask[np.newaxis, :, :]
+
+    return cube, picked_mz, tissue_mask, ref_image
+
+
+
+
 def build_masked_desi_cube(imz, mz_list, ref_mz, tol=0.2, mask_invert=False):
     """
     Build a TIC-normalized and masked DESI datacube using a reference m/z.
@@ -184,6 +356,101 @@ def get_norm_masked_images(imz, coords, mz_list, tol, mask):
             norm_intensity = ion_intensity / tic if tic > 0 else 0
             cube[i, y-1, x-1] = norm_intensity
     return cube * mask[np.newaxis, :, :]
+
+
+def pick_top_peaks(imz, num_peaks=1000):
+    """
+    Compute the average spectrum across the DESI dataset and pick the top peaks.
+
+    Parameters
+    ----------
+    imz : ImzMLParser object
+        The loaded DESI dataset.
+    num_peaks : int, optional (default=1000)
+        Number of top peaks to retain.
+
+    Returns
+    -------
+    picked_mz : np.ndarray
+        Sorted array of selected m/z values.
+    picked_int : np.ndarray
+        Intensities of the selected peaks.
+    """
+
+    mz_dict = {}
+    for idx in range(len(imz.coordinates)):
+        mzs, intensities = imz.getspectrum(idx)
+        for m, inten in zip(mzs, intensities):
+            mz_dict[m] = mz_dict.get(m, 0) + inten
+
+    all_mz = np.array(list(mz_dict.keys()))
+    all_int = np.array(list(mz_dict.values()))
+
+    # Get indices of top peaks
+    top_idx = np.argsort(all_int)[-num_peaks:]
+    picked_mz = all_mz[top_idx]
+    picked_int = all_int[top_idx]
+
+    # Sort by m/z
+    order = np.argsort(picked_mz)
+    return picked_mz[order], picked_int[order]
+
+
+def build_masked_desi_cube(imz, mz_list, ref_mz, tol=0.2, mask_invert=False):
+    """
+    Build a TIC-normalized and masked DESI datacube using a reference m/z.
+
+    Parameters
+    ----------
+    imz : ImzMLParser object
+        The loaded DESI dataset.
+    mz_list : list or np.ndarray
+        List of m/z values to extract.
+    ref_mz : float
+        Reference m/z used to create the tissue mask.
+    tol : float, optional (default=0.2)
+        m/z tolerance for integration.
+    mask_invert : bool, optional (default=False)
+        If True, invert the tissue mask (useful if Otsu misclassifies background).
+
+    Returns
+    -------
+    cube : np.ndarray
+        3D array [n_mz, height, width] of normalized and masked data.
+    tissue_mask : np.ndarray
+        2D boolean mask marking tissue regions (True = tissue).
+    ref_image : np.ndarray
+        2D reference ion image used for masking.
+    """
+
+    coords = imz.coordinates
+    x_max = max(c[0] for c in coords)
+    y_max = max(c[1] for c in coords)
+
+    # --- Step 1: Build reference ion image ---
+    ref_image = np.zeros((y_max, x_max))
+    for idx, (x, y, _) in enumerate(coords):
+        mzs, intensities = imz.getspectrum(idx)
+        sel = (mzs > ref_mz - tol) & (mzs < ref_mz + tol)
+        ref_image[y-1, x-1] = intensities[sel].sum() if sel.any() else 0
+
+    # --- Step 2: Create tissue mask using Otsu ---
+    thresh = threshold_otsu(ref_image)
+    tissue_mask = ref_image < thresh if mask_invert else ref_image > thresh
+
+    # --- Step 3: Build TIC-normalized and masked datacube ---
+    cube = np.zeros((len(mz_list), y_max, x_max))
+    for idx, (x, y, _) in enumerate(coords):
+        mzs, intensities = imz.getspectrum(idx)
+        tic = intensities.sum()
+        for i, mz_value in enumerate(mz_list):
+            sel = (mzs > mz_value - tol) & (mzs < mz_value + tol)
+            ion_intensity = intensities[sel].sum() if sel.any() else 0
+            norm_intensity = ion_intensity / tic if tic > 0 else 0
+            cube[i, y-1, x-1] = norm_intensity
+
+    cube *= tissue_mask[np.newaxis, :, :]
+    return cube, tissue_mask, ref_image
 
 
 
@@ -376,77 +643,106 @@ def clickon_desi(image_2d, desi_cube, mz_values, ypixel=None, xpixel=None):
 
 
 
-
- 
-def landmark_registration_desi_mz(desi_cube, picked_mz, mz_index, ftir_image, transform_type="affine"):
+def landmark_registration_desi_mz(desi_cube, picked_mz, mz_index, ftir_image,
+                                  transform_type="affine",
+                                  save_path="correlated_coordinates.csv"):
     """
     Landmark-based registration using a specific DESI m/z image.
-    Parameters
-    ----------
-    desi_cube : 3D np.ndarray
-        DESI cube (shape: [num_mz, y, x] or [y, x, num_mz]).
-    picked_mz : 1D np.ndarray
-        List of m/z channels corresponding to the DESI cube.
-    mz_index : int
-        Index of the m/z to use for visualization and clicking.
-    ftir_image : 2D np.ndarray
-        FTIR reference image.
-    transform_type : str
-        'affine', 'similarity', or 'projective'.
-    Returns
-    -------
-    desi_registered : 2D np.ndarray
-        DESI image aligned to FTIR.
-    tform : skimage GeometricTransform
-        Transformation object.
-    src_points : np.ndarray
-        Clicked points in DESI image.
-    dst_points : np.ndarray
-        Clicked points in FTIR image.
     """
-    # --- 1️ Extract the ion image ---
+
+    #Extract the ion image 
     if desi_cube.shape[0] == len(picked_mz):
-        # cube is (num_mz, y, x)
         desi_image = desi_cube[mz_index, :, :]
     else:
-        # cube is (y, x, num_mz)
         desi_image = desi_cube[:, :, mz_index]
-    # --- 2️ Resize DESI to roughly match FTIR ---
+
+    #Resize DESI
     desi_resized = resize(desi_image, ftir_image.shape, preserve_range=True)
- 
-    # --- 3️ Click landmarks in DESI ---
-    num_points = 4  # can be adjusted
-    print(f"\nClick {num_points} corresponding points on the DESI ion image (m/z={picked_mz[mz_index]:.2f})...")
+
+    #Click landmarks in DESI
+    num_points = 4
+    print(f"\nClick {num_points} points on DESI (m/z={picked_mz[mz_index]:.2f})")
     plt.imshow(desi_resized, cmap='viridis')
     plt.title(f"DESI m/z {picked_mz[mz_index]:.2f}")
     src_points = np.array(plt.ginput(num_points, timeout=0))
     plt.close()
- 
-    # --- 4️ Click corresponding points in FTIR ---
-    print(f"\nClick the same {num_points} points on the FTIR image...")
+
+    #Click landmarks in FTIR
+    print("\nClick same points on FTIR")
     plt.imshow(ftir_image, cmap='viridis')
     plt.title("FTIR reference")
     dst_points = np.array(plt.ginput(num_points, timeout=0))
     plt.close()
- 
-    # --- 5️ Compute the transformation ---
+
+    #Compute transform
     tform = estimate_transform(transform_type, src=src_points, dst=dst_points)
- 
-    # --- 6️ Apply transform ---
-    desi_registered = warp(desi_resized, inverse_map=tform.inverse, preserve_range=True)
- 
-    # --- 7️ Visualization ---
+
+    #Apply transform to full DESI cube
+    desi_registered_cube = np.zeros((desi_cube.shape[0], *ftir_image.shape))
+
+    for i in range(desi_cube.shape[0]):
+        tmp = resize(desi_cube[i], ftir_image.shape, preserve_range=True)
+        desi_registered_cube[i] = warp(tmp, inverse_map=tform.inverse, preserve_range=True)
+
+    #Transform DESI landmark coords into FTIR space
+    src_points_registered = tform(src_points)
+
+    #Save correlated coordinates
+    correlated_coords = np.hstack([src_points_registered, dst_points])
+    header = "DESI_x_reg,DESI_y_reg,FTIR_x,FTIR_y"
+    np.savetxt(save_path, correlated_coords, delimiter=",", header=header, comments="")
+
+    print(f"\nSaved correlated coordinates to:\n{save_path}")
+
     fig, axs = plt.subplots(1, 3, figsize=(15, 5))
     axs[0].imshow(desi_resized, cmap='viridis')
     axs[0].set_title("DESI ion image (resized)")
     axs[1].imshow(ftir_image, cmap='viridis')
     axs[1].set_title("FTIR reference")
     axs[2].imshow(ftir_image, cmap='viridis', alpha=0.5)
-    axs[2].imshow(desi_registered, cmap='viridis', alpha=0.5)
+    axs[2].imshow(desi_registered_cube[mz_index], cmap='viridis', alpha=0.5)
     axs[2].set_title("Overlay (registered)")
     for ax in axs:
         ax.axis('off')
     plt.tight_layout()
     plt.show()
- 
-    return desi_registered, tform, src_points, dst_points
+
+    return desi_registered_cube, tform, src_points, dst_points, src_points_registered
+
+
+
+
+def downsample_ftir_cube(ftir_cube, downscale_factor, interpolation=cv2.INTER_AREA):
+    """
+    Downsample FTIR cube spatially by a factor using OpenCV.
+
+    Parameters
+    ----------
+    ftir_cube : np.ndarray
+        Shape (num_wavenumbers, y, x)
+    downscale_factor : float
+        Factor to reduce size (e.g. 2, 4, 5)
+    interpolation : cv2 flag
+        cv2.INTER_AREA recommended for downsampling
+
+    Returns
+    -------
+    ftir_down : np.ndarray
+        Shape (num_wavenumbers, new_y, new_x)
+    """
+
+    n_band, y, x = ftir_cube.shape
+    new_y = int(y / downscale_factor)
+    new_x = int(x / downscale_factor)
+
+    ftir_down = np.zeros((n_band, new_y, new_x), dtype=ftir_cube.dtype)
+
+    for i in range(n_band):
+        ftir_down[i] = cv2.resize(
+            ftir_cube[i],
+            (new_x, new_y),          # (width, height)
+            interpolation=interpolation
+        )
+
+    return ftir_down
+
