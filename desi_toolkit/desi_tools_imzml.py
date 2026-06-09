@@ -1,4 +1,4 @@
-# desi_toolkit/desi_tools.py
+# desi_toolkit/desi_tools_imzml.py
 
 import numpy as np
 import pyimzml
@@ -24,98 +24,6 @@ def test_function_start():
     checking to see if this works
     """
     print ("calling the function works")
-
-
-
-def read_desi(txtfilename: str):
-
-    # Read in the mass data
-    mass = np.genfromtxt(
-        txtfilename, delimiter="\t", skip_header=3, dtype=np.float32, max_rows=1
-    )
-    mass = mass[3:]
-
-    # Read in the data block, including the x and y coordinates
-    data = np.genfromtxt(txtfilename, delimiter="\t", skip_header=4, dtype=np.float32)
-
-    # Determine the x and y coordinates (in micrometers?) and the number of pixels
-    xpositions = data[:, 1]
-    ypositions = data[:, 2]
-    xpixels = np.unique(xpositions).shape[0]
-    ypixels = np.unique(ypositions).shape[0]
-
-    # Remove the x/y coordinates from the data block and convert to integers
-    data = data[:, 3:-2]
-    data.astype(np.int32)
-
-    # Sort the data into increasing mass
-    sorted = mass.argsort()
-    mass = mass[sorted]
-    data = data[:, sorted]
-    data = tic_normalize(data)
-
-    # Calculate the total ion spectrum
-    totalspectrum = np.sum(data, 0)
-
-    # Reshape the data into a hypercube
-    data = data.reshape(ypixels, xpixels, -1)
-
-    # Calculate the total ion image
-    totalimage = np.sum(data, 2)
-
-    # # Plot total ion spectrum and total ion image
-    # plt.stem(mass,totalspectrum, markerfmt=" ")
-    # plt.show()
-
-    # plt.imshow(totalimage)
-    # plt.show()
-    
-    dict_to_return = {'data': data,
-                      'totalimage': totalimage, 
-                      'xpositions': xpositions, 
-                      'ypositions': ypositions, 
-                      'xpixels': xpixels, 
-                      'ypixels': ypixels,
-                      'totalspectrum': totalspectrum,
-                      'totalimage': totalimage,
-                      'mass': mass      
-        }
-    
-    return dict_to_return 
-
-
-
-def tic_normalize(data_matrix):
-    """
-    Performs Total Ion Current (TIC) normalization on a 2D mass spectrometry array.
-    Assumes rows are individual pixels (spectra) and columns are m/z intensities.
-    """
-    print("Applying TIC Normalization...")
-    
-    # 1. Calculate the total intensity sum (TIC) for each pixel.
-    # keepdims=True keeps the result as a column vector so we can divide the 2D matrix by it.
-    pixel_tics = np.nansum(data_matrix, axis=1, keepdims=True)
-    
-    # 2. Prevent division by zero for pixels that are completely blank/empty.
-    # We temporarily change 0s to 1s. (0 divided by 1 is still 0, so the data remains correct).
-    pixel_tics[pixel_tics == 0] = 1 
-    
-    # 3. Divide each pixel's spectrum by its TIC
-    normalized_data = data_matrix / pixel_tics
-    
-    # 4. Scale the data back to a readable intensity range.
-    # By multiplying by the median TIC of the whole image, your peak intensities 
-    # remain in the 10^4 to 10^9 range rather than becoming fractions like 0.0001.
-    valid_tics = pixel_tics[pixel_tics > 1]
-    if len(valid_tics) > 0:
-        median_tic = np.median(valid_tics)
-        normalized_data = normalized_data * median_tic
-        
-    print("TIC Normalization complete.")
-    return normalized_data
-
-
-
 
 
 
